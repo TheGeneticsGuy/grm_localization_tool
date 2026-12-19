@@ -474,6 +474,9 @@ def sleep_with_countdown(seconds: float, prefix_msg: str) -> None:
     sys.stdout.write("\r" + " " * (len(prefix_msg) + 28) + "\r")
     sys.stdout.flush()
 
+class DailyQuotaExhaustedError(Exception):
+    """Raised when the Gemini API returns a 429 Daily Quota limit so we can save and exit immediately."""
+    pass
 
 def translate_batch_with_gemini(
     client: genai.Client,
@@ -483,7 +486,7 @@ def translate_batch_with_gemini(
     batch_num: int,
     total_batches: int,
     g_prog: GlobalProgress,
-    thinking_budget: int = 1024,
+    thinking_level: str = "LOW",  # Options: MINIMAL, LOW, MEDIUM, HIGH
 ) -> Dict[int, str]:
     lang_info = TARGET_LANGUAGES[lang_key]
     target_name = lang_info["name"]
@@ -513,7 +516,6 @@ STRICT UI & BREVITY RULES (CRITICAL!):
 
     prompt_text = "\n".join(prompt_lines)
 
-    # Use the balanced thinking budget (default 1024 tokens per batch)
     use_custom_thinking = True
     max_retries = 4
 
@@ -521,7 +523,7 @@ STRICT UI & BREVITY RULES (CRITICAL!):
         stream_state = {
             "items_done": 0,
             "active": True,
-            "phase": "Thinking" if (use_custom_thinking and thinking_budget > 0) else "Waiting for API",
+            "phase": f"Thinking ({thinking_level})" if use_custom_thinking else "Waiting for API",
             "start_ts": time.time(),
         }
 
@@ -561,9 +563,10 @@ STRICT UI & BREVITY RULES (CRITICAL!):
                 response_mime_type="application/json",
                 response_schema=TranslationBatchResponse,
             )
-            if use_custom_thinking and thinking_budget >= 0:
+            if use_custom_thinking and thinking_level:
+                level_enum = getattr(types.ThinkingLevel, thinking_level.upper(), types.ThinkingLevel.LOW)
                 cfg_kwargs["thinking_config"] = types.ThinkingConfig(
-                    thinking_budget=thinking_budget
+                    thinking_level=level_enum
                 )
 
             config = types.GenerateContentConfig(**cfg_kwargs)
@@ -581,7 +584,6 @@ STRICT UI & BREVITY RULES (CRITICAL!):
                     stream_state["phase"] = "Streaming"
                     accumulated_json.append(chunk_text)
                     full_so_far = "".join(accumulated_json)
-                    # Count how many `"id": <num>` objects have streamed in so far!
                     stream_state["items_done"] = len(STREAM_ID_RE.findall(full_so_far))
 
             stream_state["active"] = False
@@ -615,12 +617,32 @@ STRICT UI & BREVITY RULES (CRITICAL!):
             ticker_thread.join()
             err_msg = str(e)
 
-            # If the specific model doesn't support custom thinking_budget, fallback gracefully
             if use_custom_thinking and ("thinking" in err_msg.lower() or "400" in err_msg):
                 use_custom_thinking = False
                 sys.stdout.write(f"\r  [i] Model requires default thinking config; adjusting and retrying immediately...\n")
                 sys.stdout.flush()
                 continue
+
+            if "402" in err_msg or "prepayment credits are depleted" in err_msg.lower():
+                raise DailyQuotaExhaustedError("AI Studio Prepay balance is $0 (HTTP 402). Add funds at https://aistudio.google.com/billing.")
+            
+            if "429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg:
+                is_daily_limit = (
+                    "per day" in err_msg.lower()
+                    or "PerDay" in err_msg
+                    or "free_tier_requests" in err_msg
+                )
+                retry_match = re.search(r"Please retry in ([0-9a-zA-Z\.]+)", err_msg)
+                limit_match = re.search(r"limit:\s*(\d+)", err_msg)
+                wait_str = retry_match.group(1) if retry_match else "unknown time"
+                limit_str = f" (Daily Free Tier Limit: {limit_match.group(1)} requests/day)" if limit_match else ""
+
+                if is_daily_limit:
+                    raise DailyQuotaExhaustedError(
+                        f"Daily API Quota Exhausted for model '{model_name}'{limit_str}.\n"
+                        f"             Google API says: Please retry in {wait_str}.\n"
+                        f"             Tip: Increase --batch-size to 150, switch --model, or use your paid key with Pro credits."
+                    )
 
             sys.stdout.write(f"\n  [!] API Error on Batch {batch_num}/{total_batches} (Attempt {attempt}/{max_retries}): {err_msg}\n")
             sys.stdout.flush()
@@ -751,8 +773,6 @@ def prepare_language_queue(
             continue
 
         norm_key = unescape_lua_string(tline.raw_key)
-        if norm_key in DO_NOT_TRANSLATE_KEYS:
-            continue
 
         if norm_key == "24HR_Notation" and (norm_key, tline.occurrence) not in occ_map and norm_key not in fallback_map:
             resolved_translations[idx] = ""
@@ -770,9 +790,13 @@ def prepare_language_queue(
             existing_val = fallback_map.get(norm_key)
 
         if existing_val is not None:
+            # Preserves existing custom values (including "/грм" for "/XXXX")!
             resolved_translations[idx] = existing_val
             existing_count += 1
         else:
+            # Do not queue keys in DO_NOT_TRANSLATE_KEYS for AI translation; leave them as `= true`
+            if norm_key in DO_NOT_TRANSLATE_KEYS:
+                continue
             missing_count += 1
             clean_comment = tline.inline_comment.lstrip("- ").strip()
             to_translate_queue.append((idx, norm_key, tline.eng_source_text, clean_comment))
@@ -788,13 +812,18 @@ def process_language(
     client: Optional[genai.Client],
     args: argparse.Namespace,
     g_prog: GlobalProgress,
-) -> Dict:
+) -> Tuple[Dict, Optional[str]]:
+    """
+    Processes a single language and returns (stats_dict, abort_reason_or_None).
+    If DailyQuotaExhaustedError or Ctrl+C occurs mid-language, it still builds and returns
+    the partial stats for this language so the Markdown report includes everything done so far!
+    """
     target_path, resolved_translations, to_translate_queue, footer_lines, existing_count, missing_count = prepared_data
     is_newly_generated: Dict[int, bool] = {idx: False for idx in resolved_translations}
+    abort_reason: Optional[str] = None
 
     print(f"\n[{lang_key}.lua ({g_prog.current_lang_idx}/{g_prog.total_langs})] Existing: {existing_count} | Needs Translation: {missing_count}")
 
-    # Create backup once before modifying this language file
     if not args.dry_run and args.backup and target_path.exists():
         backup_dir = locales_dir / "backups"
         backup_dir.mkdir(exist_ok=True)
@@ -815,46 +844,50 @@ def process_language(
                 unique_requests.append((idx, norm_key, eng_src, comment))
 
         total_batches = (len(unique_requests) + args.batch_size - 1) // args.batch_size
-        for b_idx in range(total_batches):
-            batch = unique_requests[b_idx * args.batch_size : (b_idx + 1) * args.batch_size]
+        try:
+            for b_idx in range(total_batches):
+                batch = unique_requests[b_idx * args.batch_size : (b_idx + 1) * args.batch_size]
 
-            batch_results = translate_batch_with_gemini(
-                client=client,
-                model_name=args.model,
-                lang_key=lang_key,
-                batch=batch,
-                batch_num=b_idx + 1,
-                total_batches=total_batches,
-                g_prog=g_prog,
-                thinking_budget=args.thinking_budget,
-            )
+                batch_results = translate_batch_with_gemini(
+                    client=client,
+                    model_name=args.model,
+                    lang_key=lang_key,
+                    batch=batch,
+                    batch_num=b_idx + 1,
+                    total_batches=total_batches,
+                    g_prog=g_prog,
+                )
 
-            for idx, _, _, _ in batch:
-                if idx in batch_results:
-                    resolved_translations[idx] = batch_results[idx]
-                    is_newly_generated[idx] = True
-                    # Also populate any linked duplicate keys immediately
-                    for dup_idx in duplicate_idx_links.get(idx, []):
-                        resolved_translations[dup_idx] = batch_results[idx]
-                        is_newly_generated[dup_idx] = True
-                        g_prog.completed_so_far += 1
+                for idx, _, _, _ in batch:
+                    if idx in batch_results:
+                        resolved_translations[idx] = batch_results[idx]
+                        is_newly_generated[idx] = True
+                        for dup_idx in duplicate_idx_links.get(idx, []):
+                            resolved_translations[dup_idx] = batch_results[idx]
+                            is_newly_generated[dup_idx] = True
+                            g_prog.completed_so_far += 1
 
-            # CHECKPOINT SAVE AFTER EVERY BATCH! (So Ctrl+C never loses completed batches)
-            build_and_save_target_file(
-                lang_key=lang_key,
-                target_path=target_path,
-                template=template,
-                resolved_translations=resolved_translations,
-                is_newly_generated=is_newly_generated,
-                footer_lines=footer_lines,
-                override_width=args.override,
-                write_to_disk=True,
-            )
+                # Checkpoint save after every batch
+                build_and_save_target_file(
+                    lang_key=lang_key,
+                    target_path=target_path,
+                    template=template,
+                    resolved_translations=resolved_translations,
+                    is_newly_generated=is_newly_generated,
+                    footer_lines=footer_lines,
+                    override_width=args.override,
+                    write_to_disk=True,
+                )
 
-            if b_idx + 1 < total_batches and args.rpm_delay > 0:
-                sleep_with_countdown(args.rpm_delay, "  [Rate Limit Pause]")
+                if b_idx + 1 < total_batches and args.rpm_delay > 0:
+                    sleep_with_countdown(args.rpm_delay, "  [Rate Limit Pause]")
 
-    # Final build & audit for this language
+        except DailyQuotaExhaustedError as qe:
+            abort_reason = f"[QUOTA LIMIT REACHED] {qe}"
+        except KeyboardInterrupt:
+            abort_reason = "[Interrupted] Ctrl+C detected! Saving partial progress and generating report..."
+
+    # Always run final build & audit for this language (even if interrupted mid-way!)
     newly_accepted_count, skipped_ai_translations, existing_token_warnings, existing_ui_overflow = (
         build_and_save_target_file(
             lang_key=lang_key,
@@ -869,12 +902,13 @@ def process_language(
     )
 
     if not args.dry_run:
+        status_tag = " (PARTIAL - Stopped Early)" if abort_reason else ""
         print(
-            f"  [Saved] {target_path.name} "
+            f"  [Saved{status_tag}] {target_path.name} "
             f"(+{newly_accepted_count} written | {len(skipped_ai_translations)} skipped for manual review)"
         )
 
-    return {
+    stats = {
         "lang": lang_key,
         "existing": existing_count,
         "missing_before": missing_count,
@@ -883,6 +917,7 @@ def process_language(
         "existing_token_warnings": existing_token_warnings,
         "existing_ui_overflow": sorted(existing_ui_overflow, key=lambda x: x[5], reverse=True),
     }
+    return stats, abort_reason
 
 
 # =====================================================================
@@ -1021,14 +1056,14 @@ def main():
     parser.add_argument(
         "--rpm-delay",
         type=float,
-        default=4.0,
-        help="Seconds to pause between API requests for Free Tier rate limits (default: 4.0s).",
+        default=0.5,
+        help="Seconds to pause between API requests for Free Tier rate limits (default: 0.5s).",
     )
     parser.add_argument(
         "--model",
         type=str,
-        default="gemini-4-hydrogen",
-        help="Gemini model to use (default: gemini-4-hydrogen).",
+        default="gemini-helium",
+        help="Gemini model to use (default: gemini-helium).",
     )
     parser.add_argument(
         "--api-key",
@@ -1106,22 +1141,22 @@ def main():
     )
 
     all_stats = []
-    try:
-        for idx, lang_key in enumerate(selected_langs, start=1):
-            g_prog.current_lang_idx = idx
-            stats = process_language(
-                lang_key=lang_key,
-                locales_dir=locales_dir,
-                template=template,
-                prepared_data=prepared_by_lang[lang_key],
-                client=client,
-                args=args,
-                g_prog=g_prog,
-            )
-            all_stats.append(stats)
-    except KeyboardInterrupt:
-        print("\n\n[Interrupted] Ctrl+C detected! All completed batches have already been saved to disk.")
-        print("              Generating partial QA report for languages completed so far...")
+    for idx, lang_key in enumerate(selected_langs, start=1):
+        g_prog.current_lang_idx = idx
+        stats, abort_reason = process_language(
+            lang_key=lang_key,
+            locales_dir=locales_dir,
+            template=template,
+            prepared_data=prepared_by_lang[lang_key],
+            client=client,
+            args=args,
+            g_prog=g_prog,
+        )
+        all_stats.append(stats)
+        if abort_reason:
+            print(f"\n{abort_reason}")
+            print("[Saved] All completed batches up to this point have been saved and added to the report!")
+            break
 
     if all_stats:
         script_root = Path(__file__).resolve().parent
